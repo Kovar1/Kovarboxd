@@ -4,13 +4,16 @@ import logging
 import os
 import threading
 import time
-from datetime import date
+from datetime import date, timedelta
 
 import requests
 
 from pipeline import config
 
 log = logging.getLogger(__name__)
+
+# TMDb caps /movie/changes pagination at 500 pages and returns HTTP 400 on page 501.
+CHANGES_MAX_PAGES = 500
 
 
 class TmdbError(Exception):
@@ -102,13 +105,28 @@ class TmdbClient:
             params["start_date"] = start_date.isoformat()
         if end_date:
             params["end_date"] = end_date.isoformat()
-        ids = set()
-        page, total_pages = 1, 1
-        while page <= total_pages:
+        data = self.get("/movie/changes", {**params, "page": 1}) or {}
+        total_pages = data.get("total_pages", 0)
+        if total_pages > CHANGES_MAX_PAGES:
+            if start_date and end_date and start_date < end_date:
+                mid = start_date + timedelta(days=(end_date - start_date).days // 2)
+                log.info(
+                    "/movie/changes returned %s pages for %s..%s, splitting at %s",
+                    total_pages, start_date, end_date, mid,
+                )
+                return (
+                    self.changed_movie_ids(start_date, mid)
+                    | self.changed_movie_ids(mid + timedelta(days=1), end_date)
+                )
+            log.warning(
+                "/movie/changes returned %s pages for %s..%s, capping at %s",
+                total_pages, start_date, end_date, CHANGES_MAX_PAGES,
+            )
+            total_pages = CHANGES_MAX_PAGES
+        ids = {item["id"] for item in data.get("results", [])}
+        for page in range(2, total_pages + 1):
             data = self.get("/movie/changes", {**params, "page": page}) or {}
             ids.update(item["id"] for item in data.get("results", []))
-            total_pages = data.get("total_pages", 0)
-            page += 1
         return ids
 
 
